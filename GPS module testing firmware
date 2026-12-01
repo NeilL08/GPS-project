@@ -1,0 +1,120 @@
+#include <Arduino.h>
+
+HardwareSerial gps(2);
+
+// UBX-NAV-PVT: 6 header + 92 payload + 2 checksum
+uint8_t packet[100];
+int packetIndex = 0;
+
+unsigned long lastPacket = 0;
+
+// Read 4 bytes as little-endian integer
+uint32_t readU32(int offset) {
+  uint32_t value = 0;
+
+  for (int i = 0; i < 4; i++) {
+    value |= (uint32_t)packet[6 + offset + i] << (8 * i);
+  }
+
+  return value;
+}
+
+void processGPS() {
+  // Verify UBX checksum
+  uint8_t ckA = 0, ckB = 0;
+
+  for (int i = 2; i < 98; i++) {
+    ckA += packet[i];
+    ckB += ckA;
+  }
+
+  if (ckA != packet[98] || ckB != packet[99]) {
+    Serial.println("Checksum error");
+    return;
+  }
+
+  uint8_t fixType = packet[26];
+  uint8_t flags = packet[27];
+  uint8_t satellites = packet[29];
+
+  bool fixed = (fixType >= 3) && (flags & 0x01);
+
+  Serial.println("--------------------");
+  Serial.print("Satellites: ");
+  Serial.println(satellites);
+
+  Serial.print("Fix type: ");
+  Serial.println(fixType);
+
+  if (!fixed) {
+    Serial.println("GPS: SEARCHING...");
+    return;
+  }
+
+  double longitude = (int32_t)readU32(24) / 1e7;
+  double latitude = (int32_t)readU32(28) / 1e7;
+  double speed = (int32_t)readU32(60) * 0.0036;
+  double accuracy = readU32(40) / 1000.0;
+
+  Serial.println("GPS: FIXED!");
+
+  Serial.print("Latitude: ");
+  Serial.println(latitude, 7);
+
+  Serial.print("Longitude: ");
+  Serial.println(longitude, 7);
+
+  Serial.print("Speed: ");
+  Serial.print(speed, 2);
+  Serial.println(" km/h");
+
+  Serial.print("Accuracy: ");
+  Serial.print(accuracy, 2);
+  Serial.println(" m");
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // GPS TX -> ESP32 GPIO 13
+  gps.begin(115200, SERIAL_8N1, 13, -1);
+
+  Serial.println("SmartMotion GPS Starting...");
+}
+
+void loop() {
+  while (gps.available()) {
+    uint8_t b = gps.read();
+
+    if (packetIndex == 0 && b != 0xB5)
+      continue;
+
+    if (packetIndex == 1 && b != 0x62) {
+      packetIndex = (b == 0xB5) ? 1 : 0;
+      continue;
+    }
+
+    packet[packetIndex++] = b;
+
+    if (packetIndex == 6) {
+      int length = packet[4] | (packet[5] << 8);
+
+      if (packet[2] != 0x01 ||
+          packet[3] != 0x07 ||
+          length != 92) {
+        packetIndex = 0;
+        continue;
+      }
+    }
+
+    if (packetIndex == 100) {
+      // Print approximately once per second
+      if (millis() - lastPacket >= 1000) {
+        lastPacket = millis();
+        processGPS();
+      }
+
+      packetIndex = 0;
+    }
+  }
+}
